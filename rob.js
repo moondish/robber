@@ -33,7 +33,6 @@ var candidatesLib = require('./lib/candidates');
 function parseCli(argv) {
   var out = {
     capture: false,
-    har: null,
     help: false,
     listAccounts: false,
     prepare: false,
@@ -44,7 +43,8 @@ function parseCli(argv) {
     deleteAll: false,
     invalidArgs: [],
     account: null,
-    configFile: null
+    configFile: null,
+    accountsFile: null
   };
   for (var i = 0; i < argv.length; i++) {
     var a = argv[i];
@@ -77,10 +77,10 @@ function parseCli(argv) {
     else if (a.indexOf('--sso=') === 0) out.sso = a.slice('--sso='.length);
     else if (a === '--account') out.account = argv[++i] || '';
     else if (a.indexOf('--account=') === 0) out.account = a.slice('--account='.length);
+    else if (a === '--accounts') out.accountsFile = argv[++i] || '';
+    else if (a.indexOf('--accounts=') === 0) out.accountsFile = a.slice('--accounts='.length);
     else if (a === '--config') out.configFile = argv[++i] || '';
     else if (a.indexOf('--config=') === 0) out.configFile = a.slice('--config='.length);
-    else if (a === '--import-har') out.har = argv[++i] || '';
-    else if (a.indexOf('--import-har=') === 0) out.har = a.slice('--import-har='.length);
   }
   return out;
 }
@@ -95,7 +95,8 @@ function normaliseSsoMode(value) {
 
 function deleteAllGeneratedData() {
   var targets = [
-    { label: '默认配置', file: path.join(__dirname, 'config', 'config.json') },
+    { label: '基础配置', file: path.join(__dirname, 'config', 'config.json') },
+    { label: '账号配置', file: path.join(__dirname, 'config', 'accounts.json') },
     { label: '会话与模板目录', file: path.join(__dirname, 'state') },
     { label: '日志目录', file: path.join(__dirname, 'logs') },
     { label: '旧版根配置', file: path.join(__dirname, 'config.json') },
@@ -148,9 +149,12 @@ if (cli.deleteAll) {
 var configFile = configLib.resolvePath(cli.configFile || defaultConfig, __dirname);
 var resolved;
 try {
-  resolved = configLib.resolveConfig(configLib.loadRaw(configFile));
+  resolved = configLib.loadConfigFiles(configFile, {
+    baseDir: __dirname,
+    accountsFile: cli.accountsFile
+  });
 } catch (e) {
-  console.error('无法读取/解析 ' + configFile + ': ' + e.message);
+  console.error('无法读取/解析配置 (' + configFile + (cli.accountsFile ? ' / ' + cli.accountsFile : '') + '): ' + e.message);
   process.exit(1);
 }
 
@@ -173,14 +177,14 @@ if (cli.listAccounts) {
   printAccounts(resolved);
   process.exit(0);
 }
-if (resolved.mode === 'multi' && !cli.account && (cli.capture || cli.har)) {
-  console.error('多账号模式请用 --account <id> 指定要抓包/导入的账号');
+if (resolved.mode === 'multi' && !cli.account && cli.capture) {
+  console.error('多账号模式请用 --account <id> 指定要抓包的账号');
   printAccounts(resolved);
   process.exit(1);
 }
 
 // 多账号配置未指定 --account 时，由父进程做并发调度。
-var runAsSupervisor = resolved.mode === 'multi' && !cli.account && !cli.har && !cli.capture;
+var runAsSupervisor = resolved.mode === 'multi' && !cli.account && !cli.capture;
 var cfg = null;
 if (!runAsSupervisor) {
   cfg = cli.account ? resolved.byId[cli.account] : resolved.accounts[0];
@@ -226,6 +230,8 @@ var state = cfg ? {
   selectedKeys: {},
   interval: cfg.intervalSec >= 1 ? cfg.intervalSec : 2.5,
   kklxdm: String(cfg.kklxdm || '10'),
+  runtimeContextFresh: false,
+  lastContextRefreshAt: 0,
   succeeded: false,
   claim: {},      // kch -> true（已抢成，永久停）
   cooldown: {}    // kch -> 时间戳（冷却到点后再试）
@@ -263,21 +269,22 @@ function saveJson(file, obj, secure) {
 }
 
 var sessionCaptured = false;
-async function saveSession(context, statePath, reason) {
-  if (sessionCaptured) return false;
+async function saveSession(context, statePath, reason, force) {
+  if (sessionCaptured && !force) return false;
   try {
-    var state = await context.storageState();
-    var cookies = state && Array.isArray(state.cookies) ? state.cookies : [];
+    var st = await context.storageState();
+    var cookies = st && Array.isArray(st.cookies) ? st.cookies : [];
     if (!cookies.length) return false;
 
     configLib.ensureParent(statePath);
-    fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+    fs.writeFileSync(statePath, JSON.stringify(st, null, 2), 'utf8');
     try { fs.chmodSync(statePath, 0o600); } catch (e) {}
+    var firstSave = !sessionCaptured;
     sessionCaptured = true;
     var names = cookies.map(function (c) { return c.name; }).filter(function (v, i, all) {
       return v && all.indexOf(v) === i;
     });
-    log('✓ 登录会话已保存一次: ' + statePath + ' (' + cookies.length + ' 个 Cookie: ' + names.join(', ') + ')' +
+    log((firstSave ? '✓ 登录会话已保存: ' : '✓ 登录会话已刷新: ') + statePath + ' (' + cookies.length + ' 个 Cookie: ' + names.join(', ') + ')' +
       (reason ? ' [' + reason + ']' : ''), 'ok');
     return true;
   } catch (e) {
@@ -317,7 +324,13 @@ function saveTemplates() {
   if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
     delete existing.responses;
     sanitisePersistentTemplate(existing);
-    out = configLib.deepMerge(existing, out);
+    var merged = params.deepCopy(existing);
+    merged.api = configLib.deepMerge(existing.api || {}, out.api || {});
+    merged.meta = configLib.deepMerge(existing.meta || {}, out.meta || {});
+    ['ctx', 'display', 'query', 'detail', 'submit', 'drop', 'choosed', 'xkkz'].forEach(function (key) {
+      if (out[key] != null) merged[key] = out[key];
+    });
+    out = merged;
   }
   saveJson(target, out, true);
 }
@@ -339,18 +352,22 @@ function selectionPath() {
   return apiLib.DEFAULTS.index;
 }
 
+function zfsoftLoginPath() {
+  return cfg.zfsoftLoginPath || '/xtgl/login_slogin.html';
+}
+
+function zfsoftLoginUrl() {
+  return apiLib.resolveUrl(cfg.base, zfsoftLoginPath());
+}
+
 function loginPath() {
-  var mode = String(cfg.authMode || '').toLowerCase();
+  var mode = String(cfg.authMode || 'auto').toLowerCase();
   if (mode === 'zfsoft') {
-    return cfg.zfsoftLoginPath || '/xtgl/login_slogin.html';
+    return zfsoftLoginPath();
   }
   if (cfg.ssoPath) return cfg.ssoPath;
   if (cfg.loginPath) return cfg.loginPath;
-  // WEngine 反代不能回退到选课首页，否则会直接触发正方二段登录。
-  if (mode === 'wengine') {
-    try { return new URL(cfg.base).origin + '/sso/lyiotlogin'; } catch (e) { return '/sso/lyiotlogin'; }
-  }
-  return cfg.loginPath || cfg.indexPath || selectionPath();
+  return zfsoftLoginPath();
 }
 
 function pageUrl(p, addLayout) {
@@ -371,9 +388,6 @@ function loginUrl() {
 
 function ssoUrl() {
   var pathValue = cfg.ssoPath || cfg.loginPath;
-  if (!pathValue && String(cfg.authMode || '').toLowerCase() === 'wengine') {
-    try { pathValue = new URL(cfg.base).origin + '/sso/lyiotlogin'; } catch (e) { pathValue = '/sso/lyiotlogin'; }
-  }
   return pathValue ? apiLib.resolveUrl(cfg.base, pathValue) : '';
 }
 
@@ -740,10 +754,20 @@ var loginWaitNotice = {};
 async function handleLoginPage(page) {
   var url = page.url();
   if (!apiLib.isLoginUrl(url)) return false;
+  // WEngine 反向代理页本身是认证方式选择页（统一认证/企业微信），没有密码表单。
+  if (apiLib.isReverseProxyAuthUrl(url)) return false;
   if (loginHandledUrl === url) return false;
   await logFormInventory(page, 'login-page');
+  var hasCredentials = !!(cfg.login && (cfg.login.username || cfg.login.password));
   var frame = await findFormFrame(page);
   if (!frame) {
+    if (hasCredentials) {
+      // CAS 登录页默认可能停在扫码 tab，交给 autoFillLogin 尝试切换到账号/密码表单。
+      loginHandledUrl = url;
+      log('检测到登录页，尝试切换并自动填充账号/密码表单: ' + url, 'info');
+      await autoFillLogin(page);
+      return true;
+    }
     // 页面可能还在加载资源。不要在这里写 loginHandledUrl，否则表单稍后出现时永远不再重试。
     if (!loginWaitNotice[url]) {
       loginWaitNotice[url] = true;
@@ -752,7 +776,7 @@ async function handleLoginPage(page) {
     return false;
   }
   loginHandledUrl = url;
-  if (cfg.login && (cfg.login.username || cfg.login.password)) {
+  if (hasCredentials) {
     log('检测到登录表单，尝试自动填充: ' + url, 'info');
     await autoFillLogin(page);
   } else {
@@ -910,7 +934,8 @@ async function capturePageContext(page) {
     'kklxdm', 'xkkz_id', 'xkkz_xh', 'jg_id_1', 'njdm_id_1', 'zyh_id_1',
     'xqh_id', 'xszxzt', 'firstKklxdm', 'firstXkkzId', 'firstXkkzXh',
     'bklx_id', 'sfkxq', 'sfkcfx', 'sfkkjyxdxnxq', 'kzkcgs', 'gnjkxdnj',
-    'xkzgbj', 'rlkz', 'rlzlkz', 'sfkknj', 'sfkkzy', 'kzybkxy', 'sfznkx',
+    'xkzgbj', 'rlkz', 'cdrlkz', 'rlzlkz', 'txbsfrl', 'xkxskcgskg',
+    'cxcykclxxskg', 'jxbzcxskg', 'sfkknj', 'sfkkzy', 'kzybkxy', 'sfznkx',
     'zdkxms', 'bhbcyxkjxb', 'kkbk', 'kkbkdj', 'bklbkcj', 'sfkgbcx',
     'sfrxtgkcxd', 'tykczgxdcs', 'bbhzxjxb', 'zxgbxkkg'
   ];
@@ -981,6 +1006,7 @@ async function detectAuthPage(page) {
 // WEngine 反代认证页的“统一认证”入口：进入 CAS 后复用通用登录表单填充。
 async function clickCasLogin(page) {
   var clicked = false;
+  var urlBefore = page.url();
   var pagesBefore = page.context().pages().slice();
   var frames = page.frames();
   for (var i = 0; i < frames.length && !clicked; i++) {
@@ -1009,10 +1035,11 @@ async function clickCasLogin(page) {
       }
     }
     if (authPage !== page) break;
+    if (page.url() !== urlBefore) break;
     await params.sleep(200);
   }
   try { await authPage.waitForLoadState('domcontentloaded', { timeout: 30000 }); } catch (e) {}
-  await params.sleep(1000);
+  await params.sleep(600);
   if (authPage !== page) log('统一认证已在新的浏览器标签页打开', 'info');
   log('已进入统一认证登录，当前页面: ' + authPage.url(), 'info');
   return { clicked: true, page: authPage };
@@ -1152,14 +1179,31 @@ async function ensureLogin() {
   }
   if (missing.length) {
     throw new NotPreparedError('准备结果不完整，缺少: ' + missing.join('；') +
-      '。请重新运行: node rob.js --prepare --sso zfsoft|wengine');
+      '。请重新运行: node rob.js --prepare');
   }
 
   log('加载准备结果，探测会话有效性…', 'info');
   var rc = await makeRequestContext();
   if (!templates.ctx) {
-    log('学生上下文将在选课开放后动态获取', 'info');
-    return rc;
+    try {
+      var probeHeaders = apiHeaders('index');
+      probeHeaders.Accept = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+      var probeTimeout = Math.max(1000, Number(cfg.requestTimeoutSec || 30) * 1000);
+      var probeRes = await rc.get(selectionUrl(), { headers: probeHeaders, timeout: probeTimeout });
+      var probeHtml = await probeRes.text();
+      var probeLooksLikeLogin = looksLikeAuthUrl(probeRes.url()) ||
+        /<title[^>]*>[^<]*(登录|login|应用认证平台|统一身份认证)/i.test(probeHtml) ||
+        /name=["'](yhm|mm)["']/i.test(probeHtml) || /id=["'](yhm|mm)["']/i.test(probeHtml);
+      if (probeLooksLikeLogin && !extractSelectionContext(probeHtml)) {
+        throw new SessionError('选课页返回登录页面（会话已过期）');
+      }
+      log('✓ 已准备的会话有效（学生上下文将在选课开放后动态获取）', 'ok');
+      return rc;
+    } catch (e) {
+      try { await rc.dispose(); } catch (e2) {}
+      var probeDetail = e instanceof SessionError ? '会话已过期' : ('会话探测失败: ' + e.message);
+      throw new NotPreparedError(probeDetail + '。请重新运行: node rob.js --prepare');
+    }
   }
   try {
     await apiPost(rc, 'choosed', params.fetchChoosedParams(templates), { allowHtml: true });
@@ -1168,7 +1212,7 @@ async function ensureLogin() {
   } catch (e) {
     try { await rc.dispose(); } catch (e2) {}
     var detail = e instanceof SessionError ? '会话已过期' : ('会话探测失败: ' + e.message);
-    throw new NotPreparedError(detail + '。请重新运行: node rob.js --prepare --sso zfsoft|wengine');
+    throw new NotPreparedError(detail + '。请重新运行: node rob.js --prepare');
   }
 }
 
@@ -1182,7 +1226,7 @@ async function doLogin() {
   if (cfg.login && cfg.login.username) {
     log('已配置账号 ' + cfg.login.username + '，将自动填充登录表单。', 'info');
   } else {
-    log('未配置账号（config/config.json 的 login），请手动登录。', 'info');
+    log('未配置账号（config/accounts.json 的 login），请手动登录。', 'info');
   }
   log('若登录页有验证码，请在浏览器里补上并点登录。', 'info');
   log('登录后会自动跳到选课页，脚本在后台采集请求参数。', 'info');
@@ -1223,55 +1267,95 @@ async function doLogin() {
       if (page === p) page = context.pages()[0] || p;
     });
   });
+  var authMode = String(cfg.authMode || 'auto').toLowerCase();
+  var entry = loginUrl();
+  var nativeEntry = zfsoftLoginUrl();
+  if (authMode === 'wengine' && !cfg.ssoPath && !cfg.loginPath) {
+    log('未配置 ssoPath，将回落到正方原生登录入口: ' + nativeEntry, 'warn');
+  }
+  var entryStatus = 0;
+  var entryError = '';
   try {
-    var entry = loginUrl();
     log('打开登录入口: ' + entry, 'info');
     debug.log('login-start', {
       entry: entry,
       loginPath: loginPath(),
       selectionPath: selectionPath(),
-      authMode: cfg.authMode || 'auto',
+      authMode: authMode,
       bypassProxyCSP: cfg.bypassProxyCSP !== false,
       headless: !!cfg.headless
     });
-    await page.goto(entry, { timeout: 60000 });
+    var gotoRes = await page.goto(entry, { timeout: 60000 });
+    entryStatus = gotoRes ? gotoRes.status() : 0;
     await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(function () {});
     await params.sleep(300);
-    debug.log('goto-result', { url: page.url() });
+    debug.log('goto-result', { url: page.url(), status: entryStatus });
     await logFormInventory(page, 'after-goto');
   } catch (e) {
-    log('打开选课页异常（可能网络/会话问题，请在浏览器里处理并刷新）: ' + e.message, 'warn');
+    entryError = e.message;
+    log('打开登录入口异常: ' + e.message, 'warn');
   }
-  var authMode = String(cfg.authMode || 'auto').toLowerCase();
-  var auth = await detectAuthPage(page);
-  log('认证页: ' + (auth.title || '(无标题)') + ' @ ' + auth.url, 'info');
-  var isProxyAuth = auth.isReverseProxy || authMode === 'wengine';
-  if (authMode === 'manual') {
-    log('authMode=manual：请在浏览器里完成登录。', 'warn');
-  } else if (isProxyAuth) {
-    if (authMode === 'zfsoft') {
-      log('正方原生入口被 WEngine 网关强制拦截；先完成网关认证，再进入正方原生登录页', 'warn');
+
+  var alreadyInAcademic = await isInAcademicSystem(page);
+  var auth = alreadyInAcademic ? null : await detectAuthPage(page);
+  var canFallbackNative = authMode === 'auto' && entry !== nativeEntry;
+  if (canFallbackNative && !alreadyInAcademic) {
+    var landedUrl = page.url();
+    var entryBroken = !!entryError || entryStatus >= 400 ||
+      !landedUrl || /^about:blank|^chrome-error:/i.test(landedUrl);
+    if (!entryBroken && !auth.isReverseProxy && !looksLikeAuthUrl(landedUrl)) {
+      var hasLoginForm = !!(await findFormFrame(page));
+      if (!hasLoginForm) entryBroken = true;
     }
-    log('检测到反向代理认证页（应用认证平台/WEngine）', 'info');
-    if (cfg.login && (cfg.login.username || cfg.login.password)) {
-      log('尝试通过“统一认证”登录…', 'info');
-      var casResult = await clickCasLogin(page);
-      if (casResult.clicked) {
-        page = casResult.page;
-        log('CAS 登录页: ' + page.url(), 'info');
-        await autoFillLogin(page);
+    if (entryBroken) {
+      var reason = entryError || (entryStatus >= 400 ? ('HTTP ' + entryStatus) : ('未识别到有效认证页: ' + landedUrl));
+      log('自动登录入口不可用（' + reason + '），回落到正方原生登录页: ' + nativeEntry, 'warn');
+      try {
+        await page.goto(nativeEntry, { timeout: 60000 });
+        await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(function () {});
+        await params.sleep(300);
+        debug.log('fallback-native-result', { url: page.url() });
+        await logFormInventory(page, 'after-fallback');
+      } catch (e2) {
+        log('回落正方原生登录页异常（请在浏览器里手动处理）: ' + e2.message, 'warn');
+      }
+      alreadyInAcademic = await isInAcademicSystem(page);
+      auth = alreadyInAcademic ? null : await detectAuthPage(page);
+    }
+  }
+
+  if (alreadyInAcademic) {
+    log('已处于教务系统页面（复用了有效会话），跳过登录步骤: ' + page.url(), 'ok');
+  } else {
+    log('认证页: ' + (auth.title || '(无标题)') + ' @ ' + auth.url, 'info');
+    var isProxyAuth = auth.isReverseProxy || (authMode === 'wengine' && looksLikeAuthUrl(auth.url));
+    if (authMode === 'manual') {
+      log('authMode=manual：请在浏览器里完成登录。', 'warn');
+    } else if (isProxyAuth) {
+      if (authMode === 'zfsoft') {
+        log('正方原生入口被 WEngine 网关强制拦截；先完成网关认证，再进入正方原生登录页', 'warn');
+      }
+      log('检测到反向代理认证页（应用认证平台/WEngine）', 'info');
+      if (cfg.login && (cfg.login.username || cfg.login.password)) {
+        log('尝试通过“统一认证”登录…', 'info');
+        var casResult = await clickCasLogin(page);
+        if (casResult.clicked) {
+          page = casResult.page;
+          log('CAS 登录页: ' + page.url(), 'info');
+          await autoFillLogin(page);
+        } else {
+          log('未找到统一认证入口，请在浏览器里选择统一认证或企业微信完成登录。', 'warn');
+        }
       } else {
-        log('未找到统一认证入口，请在浏览器里选择统一认证或企业微信完成登录。', 'warn');
+        log('请在认证页选择“统一认证”或“企业微信”完成登录；脚本会等待反代回跳，不会关闭浏览器。', 'warn');
       }
     } else {
-      log('请在认证页选择“统一认证”或“企业微信”完成登录；脚本会等待反代回跳，不会关闭浏览器。', 'warn');
+      await autoFillLogin(page);
     }
-  } else {
-    await autoFillLogin(page);
+    log('当前页面: ' + page.url(), 'info');
+    await resumeViaSso(page);
+    await handleLoginPage(page);
   }
-  log('当前页面: ' + page.url(), 'info');
-  await resumeViaSso(page);
-  await handleLoginPage(page);
   var academicReady = false;
   var initialSelection = await ensureSelectionPage(page);
   if (initialSelection || await isInAcademicSystem(page)) {
@@ -1289,7 +1373,7 @@ async function doLogin() {
     await handleLoginPage(page);
     var captureSelection = await ensureSelectionPage(page);
     if (captureSelection || await isInAcademicSystem(page)) {
-      await saveSession(context, statePath, '教务系统会话');
+      await saveSession(context, statePath, '教务系统会话', true);
     }
     await params.sleep(1000);
   }
@@ -1297,6 +1381,10 @@ async function doLogin() {
   var deadline = Date.now() + (cfg.loginTimeoutMin || 5) * 60000;
   var queryAttempted = false;
   while (!cli.capture && Date.now() < deadline) {
+    if (!browser.isConnected() || !context.pages().length) {
+      log('登录浏览器已关闭，停止等待。', 'warn');
+      break;
+    }
     await resumeViaSso(page);
     await handleLoginPage(page);
     var loopSelection = await ensureSelectionPage(page);
@@ -1308,7 +1396,12 @@ async function doLogin() {
     if (academicReady && !templates.query && !queryAttempted) {
       await tryTriggerQuery(page);
       queryAttempted = true;
-      await params.sleep(1000);
+      // 选课若已开放，给页面 XHR（Display / PartDisplay / ChoosedDisplay）短暂落盘时间。
+      var settleUntil = Date.now() + 2500;
+      while (Date.now() < settleUntil && !templates.query && browser.isConnected()) {
+        await params.sleep(500);
+      }
+      await capturePageContext(page);
       continue;
     }
     if (academicReady) break;
@@ -1323,17 +1416,17 @@ async function doLogin() {
       try { debug.log('login-timeout-snapshot', await pageSnapshot(page)); } catch (e) {}
       log('调试日志已写入: ' + debug.file, 'warn');
     }
-    log('排查建议：用 node rob.js --capture 抓一次，或导出 HAR 后运行 node rob.js --import-har 文件.har', 'warn');
-    if (await isInAcademicSystem(page)) {
-      await saveSession(context, statePath, '超时前保留教务系统会话');
+    log('排查建议：用 node rob.js --capture 打开浏览器抓包诊断。', 'warn');
+    if (browser.isConnected() && await isInAcademicSystem(page)) {
+      await saveSession(context, statePath, '超时前保留教务系统会话', true);
     }
     closingBrowser = true;
-    await browser.close();
+    try { await browser.close(); } catch (e) {}
     process.exit(1);
   }
   log(cli.capture ? '抓包结束，保存结果…' : '当前可采集模板已收集，保存会话…', 'ok');
-  if (await isInAcademicSystem(page)) {
-    await saveSession(context, statePath, cli.capture ? '抓包完成' : '模板就绪');
+  if (browser.isConnected() && await isInAcademicSystem(page)) {
+    await saveSession(context, statePath, cli.capture ? '抓包完成' : '模板就绪', true);
   }
   if (hasCapturedTemplates()) saveTemplates();
   else log('没有抓到任何接口，保留原有 ' + (cfg.templatesFile || path.join('state', 'templates.json')), 'warn');
@@ -1390,8 +1483,9 @@ function extractSelectionFields(html) {
     jg_id_1: 1, njdm_id_1: 1, zyh_id_1: 1, xqh_id: 1, xszxzt: 1,
     firstKklxdm: 1, firstXkkzId: 1, firstXkkzXh: 1, bklx_id: 1, sfkxq: 1,
     sfkcfx: 1, sfkkjyxdxnxq: 1, kzkcgs: 1, gnjkxdnj: 1, xkzgbj: 1,
-    rlkz: 1, rlzlkz: 1, sfkknj: 1, sfkkzy: 1, kzybkxy: 1, sfznkx: 1,
-    zdkxms: 1, bhbcyxkjxb: 1, kkbk: 1, kkbkdj: 1, bklbkcj: 1,
+    rlkz: 1, cdrlkz: 1, rlzlkz: 1, txbsfrl: 1, xkxskcgskg: 1,
+    cxcykclxxskg: 1, jxbzcxskg: 1, sfkknj: 1, sfkkzy: 1, kzybkxy: 1,
+    sfznkx: 1, zdkxms: 1, bhbcyxkjxb: 1, kkbk: 1, kkbkdj: 1, bklbkcj: 1,
     sfkgbcx: 1, sfrxtgkcxd: 1, tykczgxdcs: 1, bbhzxjxb: 1, zxgbxkkg: 1
   };
   var out = {};
@@ -1420,8 +1514,15 @@ function extractSelectionContext(html) {
   return out.bh_id ? out : null;
 }
 
-async function bootstrapRuntimeContext(rc) {
-  if (templates.ctx && templates.ctx.xkkz_xh && templates.ctx.xklc && templates.ctx.rwlx) return true;
+function scheduleContextRefresh() {
+  if (Date.now() - state.lastContextRefreshAt >= 10000) {
+    state.runtimeContextFresh = false;
+  }
+}
+
+async function bootstrapRuntimeContext(rc, force) {
+  if (!force && state.runtimeContextFresh && templates.ctx &&
+      templates.ctx.xkkz_xh && templates.ctx.xklc && templates.ctx.rwlx) return true;
   var headers = apiHeaders('index');
   headers.Accept = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
   var timeout = Math.max(1000, Number(cfg.requestTimeoutSec || 30) * 1000);
@@ -1432,34 +1533,33 @@ async function bootstrapRuntimeContext(rc) {
   }
   var ctx = extractSelectionContext(text);
   if (!ctx) return false;
-  if (templates.ctx) ctx = Object.assign({}, templates.ctx, ctx);
   applyContextDefaults(ctx);
-  if (!templates.ctx.xklc || !templates.ctx.rwlx) {
-    var displayParams = {
-      xkkz_id: templates.xkkz || templates.ctx.xkkz_id || '',
-      kklxdm: state.kklxdm,
-      xszxzt: templates.ctx.xszxzt || '1',
-      njdm_id: templates.ctx.njdm_id || '',
-      zyh_id: templates.ctx.zyh_id || '',
-      kspage: '0',
-      jspage: '0'
-    };
-    var displayRes = await rc.post(endpointUrl('display'), {
-      headers: apiHeaders('display'),
-      form: params.flatten(displayParams),
-      timeout: timeout
-    });
-    var displayHtml = await displayRes.text();
-    var displayFields = extractSelectionFields(displayHtml);
-    if (Object.keys(displayFields).length) {
-      templates.ctx = Object.assign({}, templates.ctx, displayFields);
-      templates.display = displayParams;
-      applyContextDefaults(templates.ctx);
-      log('✓ 运行时选课轮次信息已获取: xklc=' + (templates.ctx.xklc || '?'), 'ok');
-    }
+  var displayParams = {
+    xkkz_id: templates.xkkz || templates.ctx.xkkz_id || '',
+    kklxdm: state.kklxdm,
+    xszxzt: templates.ctx.xszxzt || '1',
+    njdm_id: templates.ctx.njdm_id || '',
+    zyh_id: templates.ctx.zyh_id || '',
+    kspage: '0',
+    jspage: '0'
+  };
+  var displayRes = await rc.post(endpointUrl('display'), {
+    headers: apiHeaders('display'),
+    form: params.flatten(displayParams),
+    timeout: timeout
+  });
+  var displayHtml = await displayRes.text();
+  var displayFields = extractSelectionFields(displayHtml);
+  if (Object.keys(displayFields).length) {
+    templates.ctx = Object.assign({}, templates.ctx, displayFields);
+    templates.display = displayParams;
+    applyContextDefaults(templates.ctx);
+    log('✓ 运行时选课轮次信息已获取: kklxdm=' + state.kklxdm + ' rwlx=' + (templates.ctx.rwlx || '?') + ' xklc=' + (templates.ctx.xklc || '?'), 'ok');
   }
+  state.runtimeContextFresh = true;
+  state.lastContextRefreshAt = Date.now();
   saveTemplates();
-  log('✓ 运行时学生上下文已获取', 'ok');
+  log('✓ 运行时学生上下文已刷新', 'ok');
   if (templates.xkkz) log('✓ 运行时选课批次 xkkz_id 已更新: ' + templates.xkkz, 'ok');
   return true;
 }
@@ -1467,6 +1567,10 @@ async function bootstrapRuntimeContext(rc) {
 async function doQuery(rc) {
   var p = params.buildQueryParams(templates, state.kklxdm);
   var res = await apiPost(rc, 'query', p);
+  if (res === '0' || res === 0) {
+    scheduleContextRefresh();
+    throw new Error('课程查询返回"0"（服务端参数校验未通过或上下文过期，将刷新上下文后重试）');
+  }
   var list = params.extractList(res, ['tmpList', 'list', 'rows', 'items']);
   var changed = false;
   if (!templates.query) {
@@ -1659,8 +1763,11 @@ async function fetchJxb(rc, course) {
   }
   var p = params.fetchJxbParams(templates, course, state.kklxdm);
   var res = await apiPost(rc, 'detail', p);
-  // 服务端对"无可用可选教学班"返回 "0"（字符串）或空数组
-  if (res === '0' || res === 0) throw new NoClassError('教学班详情返回"0"：该课当前无可用可选教学班');
+  // 正方 zzxkYzb.js：详情接口返回 "0" 表示服务端参数校验失败/非法访问拦截（JS-1）
+  if (res === '0' || res === 0) {
+    scheduleContextRefresh();
+    throw new NoClassError('教学班详情返回"0"（服务端参数校验未通过或上下文已过期，将刷新上下文后重试）');
+  }
   if (res && !Array.isArray(res) && (res.do_jxb_id || res.jxb_ids)) return res;
   var arr = params.extractList(res, ['tmpList', 'list', 'rows', 'items']);
   if (!arr.length) throw new NoClassError('教学班详情为空：该课当前无可用可选教学班');
@@ -1781,7 +1888,7 @@ function handleSessionExpired() {
   log('== 会话已过期 ==', 'err');
   log(cfg.headless
     ? '服务器场景：请在本机重跑一次 --prepare 生成新的 ' + (cfg.stateFile || path.join('state', 'state.json')) + ' 后传回服务器。'
-    : '请重新运行: node rob.js --prepare --sso zfsoft|wengine', 'warn');
+    : '请重新运行: node rob.js --prepare', 'warn');
   notify('选课工具会话过期', '需要重新登录');
   process.exitCode = 2;
 }
@@ -1791,7 +1898,7 @@ async function runLoop(rc) {
   state.targets = built.list;
   state.njdm = built.njdm;
   if (!state.targets.length) {
-    log('没有配置目标课程：请编辑 config/config.json 的 targets（kch 课程号 / jxb 教学班ID / kw 关键词，至少填一个；njdm_id 年级过滤可选）', 'err');
+    log('没有配置目标课程：请编辑 config/accounts.json 的 targets（kch 课程号 / jxb 教学班ID / kw 关键词，至少填一个；njdm_id 年级过滤可选）', 'err');
     process.exitCode = 3;
     return;
   }
@@ -1802,8 +1909,8 @@ async function runLoop(rc) {
 
   while (true) {
     try {
-      if (!templates.ctx || !templates.ctx.xkkz_xh || !templates.ctx.xklc || !templates.ctx.rwlx) {
-        var contextReady = await bootstrapRuntimeContext(rc);
+      if (!state.runtimeContextFresh || !templates.ctx || !templates.ctx.xkkz_xh || !templates.ctx.xklc || !templates.ctx.rwlx) {
+        var contextReady = await bootstrapRuntimeContext(rc, !state.runtimeContextFresh);
         if (!contextReady) {
           if (!waitingForContext) {
             log('选课尚未开放或尚未返回学生上下文，持续轮询选课页…', 'info');
@@ -1830,22 +1937,21 @@ async function runLoop(rc) {
 function printHelp() {
   console.log([
     '用法:',
-    '  node rob.js --prepare --sso MODE    登录并采集 Cookie/模板，完成后退出',
+    '  node rob.js --prepare               登录并采集 Cookie/模板（默认自动识别认证方式），完成后退出',
     '  node rob.js                         使用已准备结果运行（不能自动登录）',
     '  node rob.js --account <id>          只运行指定账号',
     '  node rob.js --capture [--account]   打开浏览器抓包，按 Enter 保存',
-    '  node rob.js --import-har FILE       从 HAR 导入指定账号的模板',
     '  node rob.js --list-accounts         列出配置中的账号',
-    '  node rob.js --config FILE           使用指定配置文件',
+    '  node rob.js --config FILE           使用指定基础配置文件',
+    '  node rob.js --accounts FILE         使用指定账号与待选配置文件',
     '  node rob.js --force-login           忽略已保存会话，强制重新登录',
-    '  node rob.js --sso zfsoft            优先正方原生（网关拦截时先认证）',
-    '  node rob.js --sso wengine           反向代理/WEngine 登录入口',
+    '  node rob.js --sso zfsoft|wengine    （可选调试）强制指定认证方式，覆盖默认自动识别',
     '  node rob.js --dryrun                强制干跑（只查询，不提交）',
     '  node rob.js --delete                清空配置、Cookie/模板和日志',
     '  node rob.js --debug                 输出详细登录/跳转/表单日志',
     '  node rob.js --help                  显示本帮助',
     '',
-    '--sso 只能与 --prepare 或 --capture 一起使用。',
+    '--sso 为可选调试开关，仅能与 --prepare 或 --capture 一起使用；日常直接运行 node rob.js --prepare 即可。',
     '--dryrun 开启干跑；node rob.js 不带该参数时执行实跑。',
     '--delete 必须单独使用，不能与任何其他参数组合。',
     '接口路径可在 config/config.json 的 api 字段覆盖，例如:',
@@ -1855,6 +1961,8 @@ function printHelp() {
 
 function printAccounts(resolved) {
   console.log('账号列表（' + resolved.mode + '，并发 ' + resolved.concurrency + '）:');
+  if (resolved.configFile) console.log('  基础配置: ' + resolved.configFile);
+  if (resolved.accountsFile) console.log('  账号配置: ' + resolved.accountsFile);
   resolved.accounts.forEach(function (a) {
     var t = a.targets || {};
     var target = [t.kch ? 'kch=' + t.kch : '', t.jxb ? 'jxb=' + t.jxb : '', t.kw ? 'kw=' + t.kw : '']
@@ -1864,41 +1972,9 @@ function printAccounts(resolved) {
   });
 }
 
-async function runHarImport(file) {
-  var full = path.isAbsolute(file) ? file : path.join(__dirname, file);
-  var har;
-  try {
-    har = JSON.parse(fs.readFileSync(full, 'utf8'));
-  } catch (e) {
-    log('读取 HAR 失败: ' + e.message, 'err');
-    process.exit(1);
-  }
-
-  var store = captureLib.createStore();
-  var counts = captureLib.importHar(store, har, { base: cfg.base });
-  ['ctx', 'display', 'query', 'detail', 'submit', 'drop', 'choosed', 'xkkz', 'api', 'meta'].forEach(function (k) {
-    if (store[k] != null) templates[k] = store[k];
-  });
-  saveTemplates();
-
-  log('HAR 导入完成: 共 ' + counts.entries + ' 条记录，识别 ' + JSON.stringify(counts.kinds), 'ok');
-  log('已写入 ' + (cfg.templatesFile || path.join('state', 'templates.json')), 'ok');
-  printCaptureSummary();
-  if (captureLib.missingKinds(templates).length) {
-    log('如果缺少 query/detail/submit：请在 HAR 里确认包含对应 XHR 的 Request Payload 和 Response。', 'warn');
-  }
-  if (!counts.kinds.query && !counts.kinds.detail && !counts.kinds.submit) {
-    log('这份 HAR 只有首页/静态资源：抓包时请确认已登录、处于选课阶段，并实际点击“查询/展开/选课”。', 'warn');
-  }
-}
-
 async function main() {
   if (cli.help) {
     printHelp();
-    return;
-  }
-  if (cli.har) {
-    await runHarImport(cli.har);
     return;
   }
   if (cli.capture) {
@@ -1941,7 +2017,8 @@ if (runAsSupervisor) {
   supervisor.run(resolved, cli, {
     script: __filename,
     cwd: __dirname,
-    configFile: cli.configFile ? configFile : null
+    configFile: cli.configFile ? configFile : null,
+    accountsFile: cli.accountsFile ? configLib.resolvePath(cli.accountsFile, __dirname) : null
   }).then(function (code) {
     process.exitCode = code;
   }).catch(fatal);

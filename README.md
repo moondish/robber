@@ -13,15 +13,16 @@
 - **Node.js** (>= 16)
 - **Playwright** — 虚拟浏览器登录 + 抓取会话
 - **纯 HTTP 请求** — 抢课核心不依赖页面 UI
-- **HAR / 网络层自动识别** — 接口路径变了也不用改源码
+- **网络层自动识别** — 接口路径变了也不用改源码
 
 ## 快速开始
 
 ```bash
 npm install                      # 安装依赖（含 Playwright 浏览器）
-Copy-Item config/config.example.json config/config.json   # 生成配置（PowerShell）
-# 编辑 config/config.json：base 改成你的正方地址，填 targets 目标课程
-node rob.js --prepare --sso wengine   # 反代登录；正方原生入口用 --sso zfsoft
+Copy-Item config/config.example.json config/config.json         # 基础配置（PowerShell）
+Copy-Item config/accounts.example.json config/accounts.json     # 账号与待选课程（PowerShell）
+# 编辑 config/config.json（学校地址/轮询）与 config/accounts.json（账号/待选课程）
+node rob.js --prepare                 # 登录并采集会话/模板（自动识别认证方式）
 node rob.js --dryrun                  # 干跑：只查询和匹配，不提交
 node rob.js                           # 实跑：允许自动提交
 ```
@@ -30,21 +31,21 @@ node rob.js                           # 实跑：允许自动提交
 
 `--prepare` 会采集当前环境所有可获得的 Cookie、学生上下文和请求模板。查询模板、`xkkz_id`、`do_jxb_id` 等只能在开抢阶段取得的数据由运行时动态补齐，不需要等到那时才完成准备。
 
-所有账号（包括只有一个账号）统一使用 `accounts[]`。仅保留一个 `config/config.example.json`，在其中添加多个 `accounts[]` 条目即可切换为多账号；每个账号独立 `state` / `templates` / 日志：
+配置拆分为两份（均已加入 `.gitignore`，同时向后兼容在 `config/config.json` 中直接写 `accounts[]`）：
+- `config/config.json`：学校地址、登录入口、轮询与通知等**基础配置**（配好一次基本不动）；
+- `config/accounts.json`：账号与待选课程（单账号放 1 条，多账号放多条，每次抢课只需改这个文件；每个账号独立 `state` / `templates` / 日志）：
 
 ```bash
-node rob.js --prepare --sso wengine  # 逐账号登录，生成各自会话
-node rob.js --list-accounts    # 查看账号和文件路径
-node rob.js --dryrun           # 使用准备结果并发干跑
-node rob.js                    # 使用准备结果并发实跑
+node rob.js --prepare            # 逐账号登录，默认自动识别认证方式并生成各自会话
+node rob.js --list-accounts      # 查看账号和文件路径
+node rob.js --dryrun             # 使用准备结果并发干跑
+node rob.js                      # 使用准备结果并发实跑
 ```
 
-如果换学校/换系统版本后一直提示“等待模板”，维护者可以用抓包/HAR 诊断；普通用户不需要自己抓包：
+如果换学校/换系统版本后一直提示“等待模板”，维护者可以用抓包模式诊断；普通用户不需要自己抓包：
 
 ```bash
 node rob.js --capture           # 浏览器里登录并操作一遍，回终端按 Enter
-# 或者用 DevTools 导出 HAR：
-node rob.js --import-har 选课.har
 ```
 
 抓包会自动识别查询、详情、提交、已选、退选等接口，并写入对应账号的 `state/<id>.templates.json`。具体要抓哪些请求见 [docs/抓包清单.md](docs/抓包清单.md)。
@@ -95,32 +96,28 @@ node rob.js --import-har 选课.har
 
 ## 多账号并发
 
-复制 `config/config.example.json` 为 `config/config.json`，在 `accounts[]` 中增加账号，并填写公共 `base` 和每个账号的 `login` / `targets`：
+复制 `config/config.example.json` 为 `config/config.json` 填写学校基础配置，复制 `config/accounts.example.json` 为 `config/accounts.json` 增加账号与待选目标：
 
 ```json
-{
-  "base": "https://<your-zfsoft-host>/jwglxt",
-  "concurrency": 3,
-  "accounts": [
-    { "id": "a1", "login": { "username": "u1", "password": "p1" }, "targets": { "kch": "1001" } },
-    { "id": "a2", "login": { "username": "u2", "password": "p2" }, "targets": { "kch": "1002" } },
-    { "id": "a3", "login": { "username": "u3", "password": "p3" }, "targets": { "kw": "摄影" } }
-  ]
-}
+[
+  { "id": "a1", "login": { "username": "u1", "password": "p1" }, "targets": { "kch": "1001" } },
+  { "id": "a2", "login": { "username": "u2", "password": "p2" }, "targets": { "kch": "1002" } },
+  { "id": "a3", "login": { "username": "u3", "password": "p3" }, "targets": { "kw": "摄影" } }
+]
 ```
 
-- 第一次先运行 `node rob.js --prepare --sso wengine`，逐个账号登录并保存会话；避免同时弹出多个浏览器。
+- 第一次先运行 `node rob.js --prepare`，逐个账号登录并保存会话（默认自动识别认证方式；仅排查特殊登录链路时再使用可选调试参数 `--sso zfsoft|wengine`）。
 - 之后先运行 `node rob.js --dryrun` 核对命中；确认后直接运行 `node rob.js` 实跑。
 - 只跑某个账号：`node rob.js --account a1`。
-- 只给某个账号抓包/导入 HAR：`node rob.js --capture --account a1`、`node rob.js --import-har 选课.har --account a1`。
+- 只给某个账号抓包：`node rob.js --capture --account a1`。
 - 账号异常退出会自动重启；会话过期退出码为 2，不会盲目重启，需要重新 `--prepare` 该账号。
-- 账号默认继承顶层 `base/indexPath/api/notify`，也可以在单个账号里覆盖 `base`，适配不同学校实例。
+- **全员默认值 + 单账号覆盖**：`config/config.json` 中填写所有账号共用的默认值（如 `base`、`intervalSec`、`kklxdm`）；在 `config/accounts.json` 中平时无需重复写，只有某个账号需要例外（如不同学校 `base`、独立频率 `intervalSec` 或特定课程类别 `kklxdm`）时，在该账号条目里写入同名字段即可只对该账号覆盖生效。
 
 ## 会话与无人值守
 
-- 进入正方教务系统后只采集一次 Cookie，并写入对应账号的 `state/<id>.state.json`；准备阶段随后采集模板并退出。
+- 进入正方教务系统后采集 Cookie，并写入对应账号的 `state/<id>.state.json`；准备阶段随后采集模板并退出。
 - 普通运行只复用准备结果；会话过期会退出并提示重新执行 `--prepare`，不会自动弹浏览器。
-- 多账号模式每个账号写入各自的 `state/<id>.state.json`；首次部署先 `node rob.js --prepare --sso zfsoft|wengine`。
+- 多账号模式每个账号写入各自的 `state/<id>.state.json`；首次部署先 `node rob.js --prepare`。
 - **服务器部署**：本地 `--prepare` 一次 → 拷贝 `config/config.json`、`state/`、`logs/` → `node rob.js --dryrun` 验证 → `node rob.js` 实跑 → 配好 `notify.webhook` 收通知。
 
 ## 清空配置
@@ -163,7 +160,7 @@ npm test                         # 运行单元测试（node lib/self_test.js）
 ## 接口适配更新
 
 - 接口路径集中到 `lib/api.js`，不再散落在主流程里；`config/config.json` 的 `api` 显式覆盖优先，留空时使用抓包自动学习的结果。
-- 新增 `node rob.js --capture` 和 `node rob.js --import-har`，可从真实页面/HAR 自动学习路径、请求模板和响应结构。
+- 新增 `node rob.js --capture`，可从真实页面自动学习路径、请求模板和响应结构。
 - 兼容新版页面的 `cxZzxkYzbDisplay.html` 初始加载和 `cxZzxkYzbChoosed.html` HTML 已选列表（旧版 `ChoosedDisplay` JSON 仍可用）。
 - 提交前若抓到 `cxXkTitleMsg` 模板，会先走前置探针；退选后会刷新批次并重新获取 `do_jxb_id` 再重试。
 - 兼容 `tmpList` / `list` / `rows` / `items` / `data` 等常见响应外壳，以及 `do_jxb_id` / `jxb_ids` 两种加密 ID 字段。

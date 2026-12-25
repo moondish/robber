@@ -1,0 +1,16 @@
+[
+  {
+    "id": "account1",
+    "enabled": true,
+    "login": {
+      "username": "",
+      "password": ""
+    },
+    "targets": {
+      "kw": "",
+      "kch": "",
+      "jxb": "",
+      "njdm_id": ""
+    }
+  }
+]

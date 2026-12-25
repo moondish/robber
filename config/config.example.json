@@ -1,54 +1,11 @@
 {
   "base": "https://jwglxt.example.edu.cn/jwglxt",
-  "indexPath": "/xsxk/zzxkyzb_cxZzxkYzbIndex.html",
-  "loginPath": "",
-  "zfsoftLoginPath": "/xtgl/login_slogin.html",
   "ssoPath": "",
-  "selectionPath": "",
   "gnmkdm": "N253512",
-  "appendGnmkdm": true,
-  "api": {
-    "index": "",
-    "display": "",
-    "query": "",
-    "detail": "",
-    "submit": "",
-    "choosed": "",
-    "drop": "",
-    "title": "",
-    "batch": "",
-    "subdetail": "",
-    "notice": ""
-  },
-  "intervalSec": 2.5,
+  "intervalSec": 2,
   "fallbackAfterMisses": 5,
   "fallbackAfterSelectionFailures": 5,
   "fallbackLimit": 10,
-  "kklxdm": "10",
-  "headless": false,
-  "loginTimeoutMin": 5,
-  "requestTimeoutSec": 30,
-  "useTitleProbe": true,
-  "authMode": "auto",
-  "rewriteProxyAssets": true,
-  "bypassProxyCSP": true,
-  "debug": false,
-  "debugFile": "",
-  "accounts": [
-    {
-      "id": "account1",
-      "login": {
-        "username": "",
-        "password": ""
-      },
-      "targets": {
-        "kch": "",
-        "jxb": "",
-        "kw": "",
-        "njdm_id": "2025"
-      }
-    }
-  ],
   "notify": {
     "webhook": "",
     "beep": true
